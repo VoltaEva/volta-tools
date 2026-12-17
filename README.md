@@ -15,7 +15,7 @@ setup and the rest of what I run my validators with. It joins as more modules of
 | module | version | what it does |
 |---|---|---|
 | [vat](vat/) | 1.1.0 | keeps the vote account funded for Alpenglow VAT and sends spare SOL from the identity to your wallet |
-| [bamboost](bamboost/) | 1.1.0 | claims the Jito BAM Boost (JIP-31) of every open epoch and pays the JitoSOL out to your wallet |
+| [bamboost](bamboost/) | 1.2.0 | claims the Jito BAM Boost (JIP-31) of every open epoch and pays the JitoSOL out to your wallet |
 
 volta-tools is modular: one installer, one config, and the modules you pick. Every module has its own
 version, changelog and README: what it does, how it works, how to use it.

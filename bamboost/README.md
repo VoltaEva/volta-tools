@@ -36,6 +36,10 @@ script itself, there is nothing to install.
 - It stops when the identity holds less than 0.05 SOL.
 - Temporary failures are retried (3 tries, 10 s apart); before every retry it checks whether the
   earlier try landed. Running it again is always safe: an epoch can be claimed only once.
+- With the default public RPC it does not depend on one server: an RPC that does not answer in 10 s
+  is skipped at once, and two other public RPCs (no keys) take over. When all are silent it waits
+  5 minutes and goes through them again, as long as the run fits in 12 minutes. Only public chain
+  data and signed transactions go to them, never a key. Your own `BAMBOOST_RPC_URL` is used alone.
 - Dry run by default (`BAMBOOST_DRY_RUN=1`): it signs and simulates every transaction and sends nothing.
 
 ## What it costs
@@ -84,7 +88,7 @@ All in `~/volta-tools/.env`, section `bamboost`. They are read on every run.
 | variable | default | meaning |
 |---|---|---|
 | `BAMBOOST_PAYOUT_WALLET` | (asked) | where the JitoSOL goes; empty = another module's payout wallet, with a warning |
-| `BAMBOOST_RPC_URL` | public mainnet RPC | RPC for the claims and the payout; a validator's own RPC works only with `--full-rpc-api` |
+| `BAMBOOST_RPC_URL` | public mainnet RPC | RPC for the claims and the payout. The default one has two public spares, any other is used alone. A validator's own RPC works only with `--full-rpc-api` |
 | `BAMBOOST_CURRENT_AFTER_HOURS` | random 10..16 | the current epoch is claimed this many hours after it starts |
 | `BAMBOOST_BACKUP_AFTER` | `10` | a spare claims only epochs left unclaimed for this many epochs |
 | `BAMBOOST_TIMER_MINUTE` | random | minute of the hour for the timer |
@@ -105,11 +109,18 @@ systemctl list-timers volta-bamboost.timer
 cat ~/volta-tools/.state/bamboost.log
 ```
 
-The timer prints only when it did something. `.state/bamboost.log` keeps only real actions: one line
-per claim and payout, or a line with the reason when something failed; the same line is not written
-again while it is among the last 30. A WARNING comes when an unclaimed epoch has 3 epochs or fewer
-left. What goes into the log goes to Telegram: claims and payouts to `TG_CHAT_ID`; failures,
-warnings and stops to `TG_CHAT_ALARM`.
+The timer prints only when it did something. `.state/bamboost.log` keeps only real actions, as
+`time  version  text`: one line per claim and payout (`claim epochs 1074, 1075: 0.9638 ok`), or a line
+with the reason when something failed; the same text is not written again while it is among the last
+30. A WARNING comes when an unclaimed epoch has 3 epochs or fewer left. What goes into the log (without
+the version) goes to Telegram: claims and payouts to `TG_CHAT_ID`; failures, warnings and stops to
+`TG_CHAT_ALARM`.
+
+If a timer run fails you hear about it, and not just once: a crash, or a stop at the checks (keypair,
+vote account, payout wallet), at once; no RPC answering, on the 3rd failed run in a row. Then a
+reminder every 24 runs (about a day) until it is fixed. The count is `.state/bamboost.fails`; a run
+that gets to the end deletes it. A manual run alarms only about a crash: the text of a stop is on your
+screen.
 
 ## Failover pairs
 

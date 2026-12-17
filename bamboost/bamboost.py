@@ -24,13 +24,22 @@
 # Retries: temporary failures (RPC, BlockhashNotFound, not confirmed) get up to 3 tries 10 s apart,
 #   with an "already done?" check before each retry; final errors are not retried. Then the next
 #   timer run (hourly) tries again.
-# Log: .state/bamboost.log, real actions only (--live, --auto). One line per epoch when all is well,
-#   a line with the reason when not (the same line is not written again while it is among the
-#   last 30), a WARNING when an unclaimed epoch has 3 epochs or fewer left. Over 1 MB it moves to
-#   bamboost.log.1 (one old copy).
+# RPC: with the default public RPC, the other public RPCs in RPC_SPARE are its spares. One that does not
+#   answer in 10 s is skipped at once: up to 3 passes over the list, one try per RPC in a pass, then the
+#   run goes on with the one that answered. When all are silent: a pause of 5 min and 3 passes again, as
+#   long as the timer run fits in 12 min. Your own BAMBOOST_RPC_URL (or --rpc URL) is used alone. Only
+#   public chain data and signed transactions go to the spares, never a key.
+# Log: .state/bamboost.log, real actions only (--live, --auto), as "time  version  text". One line per
+#   epoch when all is well, a line with the reason when not (the same text is not written again while it
+#   is among the last 30), a WARNING when an unclaimed epoch has 3 epochs or fewer left. Over 1 MB it
+#   moves to bamboost.log.1 (one old copy).
 # Telegram (TG_BOT_TOKEN, TG_CHAT_ID, TG_CHAT_ALARM): the summary goes to the info chat; failures,
-#   warnings, stops and crashes go to the alarm chat. Only what went into the log is sent, so a
-#   repeat that the log drops is not sent either.
+#   warnings, stops and crashes go to the alarm chat. Only what went into the log is sent (the version
+#   stays in the log), so a repeat that the log drops is not sent either.
+# A timer run that fails: a crash, or a stop at the checks (keypair, vote account, payout wallet), alarms
+#   at once; no RPC answering, on the 3rd failed run in a row; then a reminder every 24 runs (about a day)
+#   until it is fixed. The count is .state/bamboost.fails, a run that gets to the end deletes it. A manual
+#   run alarms only about a crash: the text of a stop is on the screen.
 #
 # The reward tree comes from Jito's GCS bucket (as in the official jito-bam-boost-cli); the proof
 # is computed here, and the tree root must match the epoch's on-chain merkle distributor, or there
@@ -50,6 +59,7 @@ VOLTA_HOME = os.path.dirname(HERE)
 ENV_PATH = os.environ.get("VOLTA_ENV") or os.path.join(VOLTA_HOME, ".env")
 LOG_PATH = os.path.join(VOLTA_HOME, ".state", "bamboost.log")
 LOG_MAX = 1 << 20          # 1 MB, then -> bamboost.log.1
+FAILS_PATH = os.path.join(VOLTA_HOME, ".state", "bamboost.fails")   # timer runs that failed in a row
 
 
 def _version():
@@ -67,6 +77,10 @@ GCS = "https://storage.googleapis.com/jito-bam-boost/mainnet/{epoch}/merkle_tree
 WINDOW = 20                # epoch E can be claimed in epochs E..E+19
 WARN_LEFT = 3              # WARNING when an unclaimed epoch has <= N epochs of its window left
 TRIES, PAUSE = 3, 10       # temporary failures: tries, and seconds between them
+RPC_SPARE = ("https://solana-rpc.publicnode.com", "https://solana.api.pocket.network")   # public, no keys
+RPC_TIMEOUT = 10           # seconds per request; a normal answer takes tens of milliseconds
+REST, BUDGET = 300, 720    # seconds: the pause when every RPC is silent; the limit of a timer run (the unit has 900)
+RPC_ALARM, REMIND = 3, 24  # no RPC answers: alarm on the Nth failed timer run in a row; then a reminder every N runs
 TRANSIENT = ("BlockhashNotFound", "Blockhash not found", "Node is behind", "-32005", "-32004",
              "Too many requests", "429", "timed out", "Service unavailable")
 HDR = {"User-Agent": "curl/8.5.0", "Content-Type": "application/json"}
@@ -225,18 +239,46 @@ def http_json(url, payload=None, timeout=30, tries=3):
             time.sleep(2 * (attempt + 1))
 
 
-def rpc(url, method, params, tries=4):
-    for attempt in range(tries):
-        try:
-            r = http_json(url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, tries=1)
-        except Exception:
-            if attempt == tries - 1:
-                raise
-            time.sleep(2 * (attempt + 1))
-            continue
-        if "error" in r:
-            raise RuntimeError(json.dumps(r["error"], ensure_ascii=False))
-        return r["result"]
+class RpcDown(Exception):
+    """No RPC answered in all the tries."""
+
+
+_rpc_i = 0                 # whose turn: a failure moves on to the next RPC, and the rest go to the one that answers
+_stop = 0.0                # when a timer run must end (main sets it); 0 = a manual run: no long pauses, no limit
+
+
+def rpc(url, method, params, tries=3):
+    """`tries` passes over the list of RPCs, one try per RPC in a pass: a silent one is not waited for while
+    another answers. The list is the default public RPC and the spares RPC_SPARE; any other url (your own
+    BAMBOOST_RPC_URL, --rpc, the local validator) is used alone. When all are silent: a pause of REST and
+    again, if the run still fits in _stop (tries=1: no pause, the caller repeats)."""
+    global _rpc_i
+    urls = (url,) + RPC_SPARE if url == RPC_DEFAULT else (url,)
+    while True:
+        for n in range(tries * len(urls)):
+            if _stop and time.time() > _stop:
+                raise RpcDown("%s: the time of the run is over (%d min)" % (method, BUDGET // 60))
+            if n and n % len(urls) == 0:
+                time.sleep(2 * n // len(urls))          # a pass is over: 2 s, then 4 s
+            u = urls[_rpc_i % len(urls)]
+            try:
+                r = http_json(u, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, RPC_TIMEOUT, tries=1)
+                if "result" in r:
+                    return r["result"]
+                why, refused = json.dumps(r["error"], ensure_ascii=False), True
+            except Exception as ex:
+                why, refused = "%s: %s" % (type(ex).__name__, ex), False
+            if refused and method == "sendTransaction":  # an answer on the merits (the preflight check): send() decides
+                if "AlreadyProcessed" in why:            # it landed through an RPC too slow to answer: wait() is next
+                    return None
+                raise RuntimeError(why)
+            if len(urls) > 1:
+                print("RPC %s: %s: %s" % (urllib.parse.urlsplit(u).hostname, method, why[:160]), file=sys.stderr)
+                _rpc_i += 1
+        if tries == 1 or refused or time.time() + REST > _stop:
+            raise RpcDown("%s: %s" % (method, why))
+        print("RPC: all are silent, a pause of %d min and again" % (REST // 60), file=sys.stderr)
+        time.sleep(REST)
 
 
 def token_amount(url, addr_b58):
@@ -354,7 +396,7 @@ def wait(url, sig, timeout=75):
     while time.time() - t0 < timeout:
         time.sleep(2)
         try:
-            s = rpc(url, "getSignatureStatuses", [[sig], {"searchTransactionHistory": False}])["value"][0]
+            s = rpc(url, "getSignatureStatuses", [[sig], {"searchTransactionHistory": False}], tries=1)["value"][0]
         except Exception:
             continue
         if s:
@@ -393,7 +435,8 @@ def send(url, build, already=None):
                 pass
         try:
             tx, sig = build(latest_bh(url))
-            rpc(url, "sendTransaction", [tx, {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 5}])
+            rpc(url, "sendTransaction", [tx, {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 5}],
+                tries=1)                    # nobody took it: a new blockhash, the old one would expire during the passes
         except RuntimeError as ex:          # the RPC answered with an error, usually the preflight check
             t = transient(str(ex))
             if not t:
@@ -577,7 +620,7 @@ def ts():
 
 
 def log_lines(lines, path=None):
-    """lines: [(level, text)], level info or alarm. Written to the log as "time  text"; a text that is
+    """lines: [(level, text)], level info or alarm. Written to the log as "time  version  text"; a text that is
     already among the last 30 lines is not written again. Over LOG_MAX the file moves to .1 (one old
     copy). Returns the lines really written: those go to Telegram. If the log can't be written, returns
     all of them (better to hear about a failure twice)."""
@@ -593,13 +636,13 @@ def log_lines(lines, path=None):
         if os.path.exists(path):
             with open(path, "rb") as f:
                 f.seek(max(0, os.path.getsize(path) - 8192))
-                recent = [l.split("  ", 1)[-1] for l in f.read().decode("utf-8", "replace").splitlines()[-30:]]
+                recent = [l.split("  ", 2)[-1] for l in f.read().decode("utf-8", "replace").splitlines()[-30:]]
         stamp = ts()
         with open(path, "a", encoding="utf-8") as f:
             for level, body in lines:
                 if body in recent:
                     continue
-                f.write("%s  %s\n" % (stamp, body))
+                f.write("%s  v%s  %s\n" % (stamp, VERSION, body))
                 recent.append(body)
                 written.append((level, body))
     except Exception as ex:
@@ -661,10 +704,11 @@ def load_key(path):
 
 
 # --- main ----------------------------------------------------------------------
-STATE = {"live": False}    # run_main() alarms only when a live run crashes
+STATE = {"live": False, "timer": False}    # set by main(); run_main() alarms about live runs and counts the timer's
 
 
 def main(argv=None):
+    global _stop
     ap = argparse.ArgumentParser(
         prog="bamboost.py",
         description="Jito BAM Boost: claim to the identity, then pay the JitoSOL out to your payout wallet. "
@@ -694,9 +738,9 @@ def main(argv=None):
         token, info_chat, alarm_chat = tg_conf()
         if not token:
             sys.exit("no Telegram in %s (TG_BOT_TOKEN, TG_CHAT_ID): run install.sh to set it up" % ENV_PATH)
-        ok1 = tg_send(info_chat, "\U0001F514 BAM Boost on %s: test, info chat (bamboost %s)" % (host, VERSION), token)
+        ok1 = tg_send(info_chat, "\U0001F514 BAM Boost on %s: test, info chat" % host, token)
         ok2 = ok1 if alarm_chat == info_chat else tg_send(
-            alarm_chat, "\U0001F514 BAM Boost on %s: test, alarm chat (bamboost %s)" % (host, VERSION), token)
+            alarm_chat, "\U0001F514 BAM Boost on %s: test, alarm chat" % host, token)
         print("Telegram: info %s, alarm %s%s" % ("sent" if ok1 else "NOT sent", "sent" if ok2 else "NOT sent",
                                                  " (the same chat)" if alarm_chat == info_chat else ""))
         return
@@ -707,8 +751,9 @@ def main(argv=None):
     if a.live and dry_conf and not a.dry:
         sys.exit("BAMBOOST_DRY_RUN=1 in %s: dry runs only. Set it to 0 once a dry run looks right" % ENV_PATH)
     live = (a.live or a.auto) and not (a.dry or dry_conf)
-    STATE["live"] = live
     quiet = a.auto and live                     # the timer prints only when it did something
+    STATE["live"], STATE["timer"] = live, quiet
+    _stop = time.time() + BUDGET if quiet else 0.0     # a timer run has a time limit (see rpc)
     hdr, events, logl = [], [], []              # logl: lines for the log, written only in a live run
     say = (lambda s: events.append(s)) if quiet else print
     head = (lambda s: hdr.append(s)) if quiet else print
@@ -717,14 +762,17 @@ def main(argv=None):
     def finish(code=0):
         if live:
             notify(log_lines(logl))
+        if quiet:
+            try:
+                os.remove(FAILS_PATH)       # the timer run got to the end: the series of failures is over
+            except OSError:
+                pass
         if quiet and events:
             print("\n".join(hdr + events))
         if code:
             sys.exit(code)
 
-    def stop(why):                              # a setup problem: a live run also logs it and alarms once
-        if live:
-            notify(log_lines([("alarm", "%s  %s  STOP: %s" % (VERSION, host, why))]))
+    def stop(why):                              # a setup problem; run_main() tells about it when it is a timer run
         sys.exit(why)
 
     url = a.rpc or CONF.get("BAMBOOST_RPC_URL") or RPC_DEFAULT
@@ -770,7 +818,7 @@ def main(argv=None):
                 lid or "not answering",
                 "the voting identity: normal mode" if active
                 else "not the voting identity: spare insurance (only epochs unclaimed for %d+ epochs)" % backup_after))
-    tag = "%s  %s  %s" % (VERSION, host, ("auto" if active else "spare") if a.auto else "manual")
+    tag = "%s  %s" % (host, ("auto" if active else "spare") if a.auto else "manual")
 
     ep = rpc(url, "getEpochInfo", [{"commitment": "confirmed"}])
     cur = ep["epoch"]
@@ -794,8 +842,8 @@ def main(argv=None):
         dists = [distributor(e) for e in epochs]
         keys = [b58e(claim_status(ident, d)) for d in dists] + [b58e(d) for d in dists]
         accs = []
-        for n in range(0, len(keys), 100):
-            accs += rpc(url, "getMultipleAccounts", [keys[n:n + 100], {"encoding": "base64", "commitment": "confirmed"}])["value"]
+        for n in range(0, len(keys), 10):        # the public RPCs take 10 keys per request, no more
+            accs += rpc(url, "getMultipleAccounts", [keys[n:n + 10], {"encoding": "base64", "commitment": "confirmed"}])["value"]
         k = len(epochs)
         claimed = {e for e, acc in zip(epochs, accs[:k]) if acc}
         roots = {e: (base64.b64decode(acc["data"][0])[9:41] if acc else None) for e, acc in zip(epochs, accs[k:])}
@@ -831,13 +879,13 @@ def main(argv=None):
                 amount, proof, root = tree_proof(e, ident)
             except Exception as ex:
                 say("%d  could not get the tree from GCS: %s; the next run tries again" % (e, str(ex)[:80]))
-                logl.append(("alarm", "%s  e%d  could not get the tree from GCS" % (tag, e)))
+                logl.append(("alarm", "%s  epoch %d: could not get the tree from GCS" % (tag, e)))
             if amount is not None and amount <= 0:
                 info("%d  not in the tree" % e)
                 continue
             if amount is not None and root != roots[e]:
                 say("%d  the GCS tree root does not match the on-chain root, skip" % e)
-                logl.append(("alarm", "%s  e%d  the GCS tree root does not match the on-chain root, skip" % (tag, e)))
+                logl.append(("alarm", "%s  epoch %d: the GCS tree root does not match the on-chain root, skip" % (tag, e)))
                 amount = None
             if amount is not None and not live:
                 tx, sig = build_claim(seed, ident, e, amount, proof, latest_bh(url))
@@ -865,12 +913,12 @@ def main(argv=None):
                     ok = True
                     claimed_ok.append((e, amount))
                 else:
-                    logl.append(("alarm", "%s  e%d  claim FAILED: %s" % (tag, e, st[:140])))
+                    logl.append(("alarm", "%s  epoch %d: claim FAILED: %s" % (tag, e, st[:140])))
                 say("%d  %.4f  claim %s  %s" % (e, amount / 1e9, st, sig))
                 time.sleep(1)
             if not ok and 0 <= left <= WARN_LEFT:
-                w = "WARNING: e%d is not claimed, %s" % (e, "it expires at the end of this epoch" if left <= 0
-                                                       else "it expires in %d epochs" % left)
+                w = "WARNING: epoch %d is not claimed, %s" % (e, "it expires at the end of this epoch" if left <= 0
+                                                            else "it expires in %d epochs" % left)
                 say(w)
                 logl.append(("alarm", "%s  %s" % (tag, w)))
         if not quiet or total:
@@ -922,12 +970,13 @@ def main(argv=None):
     if live and (claimed_ok or swept):
         parts = []
         if claimed_ok:
-            parts.append("claim %s %.4f ok" % ("+".join("e%d" % e for e, _ in claimed_ok),
-                                               sum(x for _, x in claimed_ok) / 1e9))
+            parts.append("claim %s %s: %.4f ok" % ("epoch" if len(claimed_ok) == 1 else "epochs",
+                                                   ", ".join(str(e) for e, _ in claimed_ok),
+                                                   sum(x for _, x in claimed_ok) / 1e9))
         if swept:
             parts.append("payout %.4f -> %s ok" % (swept / 1e9, wallet_b58[:5]))
         try:
-            parts.append("identity %.4f SOL" % (rpc(url, "getBalance", [idb, {"commitment": "confirmed"}])["value"] / 1e9))
+            parts.append("identity %.4f SOL" % (rpc(url, "getBalance", [idb, {"commitment": "confirmed"}], tries=1)["value"] / 1e9))
         except Exception:
             pass
         logl.append(("info", "%s  %s" % (tag, "  ".join(parts))))
@@ -943,14 +992,48 @@ def main(argv=None):
             print("log: %s" % LOG_PATH)
 
 
+def fail_note(kind, first):
+    """A timer run failed: one more line in bamboost.fails. Returns a note for the alarm on the `first`-th such
+    failure in a row and then on every REMIND-th, else None. The start of the series is in the text, so the
+    log's repeat filter does not swallow a new series. If the file can't be written: the alarm comes at once
+    (better to hear about a failure twice)."""
+    try:
+        os.makedirs(os.path.dirname(FAILS_PATH), exist_ok=True)
+        with open(FAILS_PATH, "a+", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (ts(), kind))
+            f.seek(0)
+            rows = [r for r in f.read().splitlines() if r.endswith("  " + kind)]
+    except Exception as ex:
+        return "  (bamboost.fails can't be written: %s)" % type(ex).__name__
+    if len(rows) % REMIND != first:
+        return None
+    return "  (failed runs in a row: %d, since %s)" % (len(rows), rows[0].split("  ")[0])
+
+
 def run_main():
-    """main() with a guard: an unexpected crash of a live run goes to the log and to the alarm chat."""
+    """main() with a guard. A failed timer run is counted by fail_note() and goes to the log and the alarm chat:
+    a crash and a stop at the checks (the text of a sys.exit: keypair, vote account, payout wallet) at once,
+    no RPC answering on the RPC_ALARM-th run in a row, then a reminder every REMIND runs until it is fixed.
+    A manual live run alarms only about a crash: the text of a stop is on the screen."""
     try:
         main()
+    except SystemExit as ex:
+        if STATE["timer"] and isinstance(ex.code, str):
+            note = fail_note("stop", 1)
+            if note is not None:
+                body = "%s  did not start: %s%s" % (socket.gethostname().split(".")[0], ex.code[:300], note)
+                notify(log_lines([("alarm", body)]))
+        raise
     except Exception as ex:
-        if STATE["live"]:
-            body = "%s  %s  crashed: %s: %s" % (VERSION, socket.gethostname().split(".")[0], type(ex).__name__,
-                                                 str(ex)[:120])
+        down = isinstance(ex, RpcDown)
+        if STATE["timer"]:
+            note = fail_note("rpc", RPC_ALARM) if down else fail_note("crash", 1)
+        else:
+            note = "" if STATE["live"] else None
+        if note is not None:
+            body = "%s  %s: %s%s" % (socket.gethostname().split(".")[0],
+                                     "RPC not answering" if down else "crashed: " + type(ex).__name__,
+                                     str(ex)[:120], note)
             notify(log_lines([("alarm", body)]))
         raise
 

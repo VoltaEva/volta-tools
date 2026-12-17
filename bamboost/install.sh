@@ -72,6 +72,7 @@ Type=oneshot
 Environment=HOME=$HOME
 Environment=VOLTA_ENV=$ENV_FILE
 ExecStart=$PY $SELF_DIR/bamboost.py --auto
+TimeoutStartSec=900
 UNIT
 
 cat > "$unit.timer" <<UNIT
